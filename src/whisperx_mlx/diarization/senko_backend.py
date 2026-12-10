@@ -17,7 +17,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from typing import Optional, Union, List, Dict, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -132,19 +132,8 @@ class SenkoDiarizationPipeline(DiarizationBackend):
             List of DiarizationSegment objects with speaker labels.
             If return_embeddings is True, also returns speaker embeddings dict.
         """
-        # Senko requires 16kHz mono WAV - convert if needed
-        temp_file = None
-        if isinstance(audio, np.ndarray):
-            import soundfile as sf
-            temp_file = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-            # Ensure mono
-            if audio.ndim > 1:
-                audio = audio.mean(axis=1)
-            sf.write(temp_file.name, audio, 16000, subtype='PCM_16')
-            audio_path = temp_file.name
-        else:
-            # Convert file to 16kHz mono if needed
-            audio_path = self._convert_audio_for_senko(audio)
+        # Senko requires 16kHz mono WAV file path
+        audio_path = self._prepare_audio_file(audio)
 
         try:
             # Run diarization in subprocess to avoid OMP conflicts with torch
@@ -172,12 +161,7 @@ class SenkoDiarizationPipeline(DiarizationBackend):
             return []
 
         finally:
-            # Clean up temp files
-            if temp_file is not None:
-                try:
-                    os.unlink(temp_file.name)
-                except OSError:
-                    pass
+            # Clean up temp file
             if self._temp_audio_file:
                 try:
                     os.unlink(self._temp_audio_file)
@@ -263,52 +247,53 @@ class SenkoDiarizationPipeline(DiarizationBackend):
             except OSError:
                 pass
 
-    def _convert_audio_for_senko(self, audio_path: str) -> str:
-        """Convert audio file to 16kHz mono WAV format required by Senko.
+    def _prepare_audio_file(self, audio: Union[str, np.ndarray]) -> str:
+        """Ensure audio is provided as a 16kHz mono WAV file path for Senko.
 
         Args:
-            audio_path: Path to input audio file
+            audio: Path to input audio file or numpy array
 
         Returns:
-            Path to converted audio file (temp file if conversion needed)
+            Path to 16kHz mono WAV audio file
         """
-        import soundfile as sf
+        # If it's a string, check if it's already a 16kHz mono WAV file
+        if isinstance(audio, str) and audio.lower().endswith(".wav"):
+            try:
+                import wave
+                with wave.open(audio, "rb") as wf:
+                    if wf.getnchannels() == 1 and wf.getframerate() == 16000 and wf.getsampwidth() == 2:
+                        return audio
+            except Exception:
+                pass
 
-        # Read audio file
-        try:
-            audio_data, sample_rate = sf.read(audio_path)
-        except Exception as e:
-            logger.warning(f"Could not read audio with soundfile: {e}, trying scipy")
-            from scipy.io import wavfile
-            sample_rate, audio_data = wavfile.read(audio_path)
-            audio_data = audio_data.astype(np.float32) / 32768.0
+        # Load audio into 16kHz mono float32 numpy array
+        if isinstance(audio, np.ndarray):
+            audio_data = audio.astype(np.float32)
+        else:
+            from whisperx_mlx.audio import load_audio
+            audio_data = load_audio(str(audio), sr=16000)
 
-        # Check if conversion is needed
-        needs_conversion = False
+        # Ensure 1D mono
+        if audio_data.ndim == 2:
+            if audio_data.shape[0] < audio_data.shape[1]:
+                audio_data = audio_data.mean(axis=0)
+            else:
+                audio_data = audio_data.mean(axis=1)
+        elif audio_data.ndim > 2:
+            audio_data = audio_data.reshape(-1, audio_data.shape[-1]).mean(axis=0)
 
-        # Convert to mono if stereo
-        if audio_data.ndim > 1 and audio_data.shape[1] > 1:
-            audio_data = audio_data.mean(axis=1)
-            needs_conversion = True
-        elif audio_data.ndim > 1:
-            audio_data = audio_data.flatten()
-            needs_conversion = True
+        # Write to temporary 16kHz mono WAV file using standard library wave
+        import wave
+        temp_file = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+        with wave.open(temp_file.name, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            pcm = (np.clip(audio_data, -1.0, 1.0) * 32767).astype(np.int16)
+            wf.writeframes(pcm.tobytes())
 
-        # Resample to 16kHz if needed
-        if sample_rate != 16000:
-            from scipy import signal
-            num_samples = int(len(audio_data) * 16000 / sample_rate)
-            audio_data = signal.resample(audio_data, num_samples)
-            needs_conversion = True
-
-        if needs_conversion:
-            # Save to temp file
-            temp_file = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-            sf.write(temp_file.name, audio_data.astype(np.float32), 16000, subtype='PCM_16')
-            self._temp_audio_file = temp_file.name
-            return temp_file.name
-
-        return audio_path
+        self._temp_audio_file = temp_file.name
+        return temp_file.name
 
     def _convert_senko_output(self, result: dict) -> List[DiarizationSegment]:
         """Convert Senko output format to DiarizationSegment list.

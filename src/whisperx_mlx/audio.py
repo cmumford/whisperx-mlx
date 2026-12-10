@@ -61,17 +61,31 @@ def load_audio(file: str, sr: int = SAMPLE_RATE) -> np.ndarray:
             "-",
         ]
         out = subprocess.run(cmd, capture_output=True, check=True).stdout
-    except subprocess.CalledProcessError as e:
-        raise RuntimeError(f"Failed to load audio: {e.stderr.decode()}") from e
-    except FileNotFoundError:
-        raise RuntimeError(
-            "FFmpeg not found. Please install FFmpeg to load audio files.\n"
-            "On macOS: brew install ffmpeg\n"
-            "On Ubuntu: sudo apt install ffmpeg"
-        )
-
-    # Convert to float32 and normalize
-    return np.frombuffer(out, np.int16).flatten().astype(np.float32) / 32768.0
+        return np.frombuffer(out, np.int16).flatten().astype(np.float32) / 32768.0
+    except (subprocess.CalledProcessError, FileNotFoundError) as ffmpeg_err:
+        # Fallback to PyAV (av package is a project dependency)
+        try:
+            import av
+            container = av.open(file)
+            if not container.streams.audio:
+                raise RuntimeError(f"No audio stream found in {file}")
+            stream = container.streams.audio[0]
+            resampler = av.AudioResampler(format="fltp", layout="mono", rate=sr)
+            frames = []
+            for frame in container.decode(stream):
+                for resampled in resampler.resample(frame):
+                    frames.append(resampled.to_ndarray())
+            container.close()
+            if frames:
+                return np.concatenate(frames, axis=1).squeeze(0)
+            return np.empty(0, dtype=np.float32)
+        except Exception as av_err:
+            if isinstance(ffmpeg_err, FileNotFoundError):
+                raise RuntimeError(
+                    f"FFmpeg not found and PyAV failed to load audio ({av_err}). "
+                    "Please install FFmpeg: brew install ffmpeg (macOS) or apt install ffmpeg (Linux)."
+                ) from av_err
+            raise RuntimeError(f"Failed to load audio: {ffmpeg_err}") from ffmpeg_err
 
 
 def pad_or_trim(array, length: int = N_SAMPLES, *, axis: int = -1):

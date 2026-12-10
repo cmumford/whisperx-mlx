@@ -11,17 +11,14 @@ import argparse
 import json
 import logging
 import os
-import sys
-import warnings
-from typing import Optional
+from typing import Any
 
 import torch
 
 from whisperx_mlx.backends import (
+    get_default_backend,
     is_apple_silicon,
     is_mlx_available,
-    get_default_backend,
-    get_default_device,
 )
 
 
@@ -151,6 +148,12 @@ def create_parser() -> argparse.ArgumentParser:
         help="Diarization backend: 'auto' uses Senko on macOS Apple Silicon, pyannote elsewhere",
     )
     parser.add_argument(
+        "--diarization-model", "--diarize-model",
+        dest="diarization_model",
+        default="pyannote/speaker-diarization-3.1",
+        help="Diarization model name for pyannote backend",
+    )
+    parser.add_argument(
         "--hf-token",
         default=None,
         help="HuggingFace token for diarization model (required for pyannote)",
@@ -166,6 +169,12 @@ def create_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Maximum number of speakers (hint for diarization)",
+    )
+    parser.add_argument(
+        "--num-speakers",
+        type=int,
+        default=None,
+        help="Exact number of speakers (sets both min-speakers and max-speakers)",
     )
 
     # Output options
@@ -227,7 +236,7 @@ def create_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def write_output(result: dict, audio_path: str, output_dir: str, output_format: str):
+def write_output(result: Any, audio_path: str, output_dir: str, output_format: str):
     """Write transcription results to file."""
     os.makedirs(output_dir, exist_ok=True)
     base_name = os.path.splitext(os.path.basename(audio_path))[0]
@@ -243,8 +252,25 @@ def write_output(result: dict, audio_path: str, output_dir: str, output_format: 
 
         elif fmt == "txt":
             with open(output_path, "w", encoding="utf-8") as f:
-                for segment in result.get("segments", []):
-                    f.write(segment.get("text", "").strip() + "\n")
+                has_speakers = any("speaker" in seg for seg in result.get("segments", []))
+                if has_speakers:
+                    last_speaker = None
+                    for segment in result.get("segments", []):
+                        sp = segment.get("speaker")
+                        text = segment.get("text", "").strip()
+                        if not text:
+                            continue
+                        if sp and sp != last_speaker:
+                            f.write(f"\n[{sp}]: {text}")
+                            last_speaker = sp
+                        elif sp:
+                            f.write(f" {text}")
+                        else:
+                            f.write(f"\n{text}")
+                    f.write("\n")
+                else:
+                    for segment in result.get("segments", []):
+                        f.write(segment.get("text", "").strip() + "\n")
 
         elif fmt == "srt":
             with open(output_path, "w", encoding="utf-8") as f:
@@ -252,7 +278,9 @@ def write_output(result: dict, audio_path: str, output_dir: str, output_format: 
                     start = format_timestamp(segment.get("start", 0), fmt="srt")
                     end = format_timestamp(segment.get("end", 0), fmt="srt")
                     text = segment.get("text", "").strip()
-                    f.write(f"{i}\n{start} --> {end}\n{text}\n\n")
+                    sp = segment.get("speaker")
+                    prefix = f"[{sp}] " if sp else ""
+                    f.write(f"{i}\n{start} --> {end}\n{prefix}{text}\n\n")
 
         elif fmt == "vtt":
             with open(output_path, "w", encoding="utf-8") as f:
@@ -261,16 +289,29 @@ def write_output(result: dict, audio_path: str, output_dir: str, output_format: 
                     start = format_timestamp(segment.get("start", 0), fmt="vtt")
                     end = format_timestamp(segment.get("end", 0), fmt="vtt")
                     text = segment.get("text", "").strip()
-                    f.write(f"{start} --> {end}\n{text}\n\n")
+                    sp = segment.get("speaker")
+                    prefix = f"<v {sp}>" if sp else ""
+                    suffix = "</v>" if sp else ""
+                    f.write(f"{start} --> {end}\n{prefix}{text}{suffix}\n\n")
 
         elif fmt == "tsv":
             with open(output_path, "w", encoding="utf-8") as f:
-                f.write("start\tend\ttext\n")
-                for segment in result.get("segments", []):
-                    start = segment.get("start", 0)
-                    end = segment.get("end", 0)
-                    text = segment.get("text", "").strip().replace("\t", " ")
-                    f.write(f"{start:.3f}\t{end:.3f}\t{text}\n")
+                has_speakers = any("speaker" in seg for seg in result.get("segments", []))
+                if has_speakers:
+                    f.write("start\tend\tspeaker\ttext\n")
+                    for segment in result.get("segments", []):
+                        start = segment.get("start", 0)
+                        end = segment.get("end", 0)
+                        sp = segment.get("speaker", "")
+                        text = segment.get("text", "").strip().replace("\t", " ")
+                        f.write(f"{start:.3f}\t{end:.3f}\t{sp}\t{text}\n")
+                else:
+                    f.write("start\tend\ttext\n")
+                    for segment in result.get("segments", []):
+                        start = segment.get("start", 0)
+                        end = segment.get("end", 0)
+                        text = segment.get("text", "").strip().replace("\t", " ")
+                        f.write(f"{start:.3f}\t{end:.3f}\t{text}\n")
 
         print(f"Saved: {output_path}")
 
@@ -316,7 +357,11 @@ def cli():
     }
 
     # Import transcription functions
-    from whisperx_mlx.transcribe import transcribe, transcribe_with_alignment, transcribe_with_diarization
+    from whisperx_mlx.transcribe import (
+        transcribe,
+        transcribe_with_alignment,
+        transcribe_with_diarization,
+    )
 
     # Process each audio file
     for audio_path in args.audio:
@@ -324,13 +369,20 @@ def cli():
 
         try:
             if args.diarize:
+                min_speakers = args.min_speakers
+                max_speakers = args.max_speakers
+                if args.num_speakers is not None:
+                    min_speakers = min_speakers or args.num_speakers
+                    max_speakers = max_speakers or args.num_speakers
+
                 result = transcribe_with_diarization(
                     audio_path,
                     model=args.model,
                     hf_token=args.hf_token,
-                    min_speakers=args.min_speakers,
-                    max_speakers=args.max_speakers,
+                    min_speakers=min_speakers,
+                    max_speakers=max_speakers,
                     diarization_backend=args.diarization_backend,
+                    diarization_model=args.diarization_model,
                     backend=args.backend,
                     device=args.device,
                     device_index=args.device_index,

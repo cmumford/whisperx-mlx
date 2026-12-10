@@ -12,7 +12,7 @@ Backends:
 import logging
 import platform
 import sys
-from typing import Optional, TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 # IMPORTANT: Import torch before senko to avoid OpenMP runtime conflicts
 # Both use OpenMP but initialize it differently; torch must go first
@@ -35,7 +35,7 @@ def is_senko_available() -> bool:
         return False
 
     try:
-        import senko
+        import senko  # noqa: F401
         return True
     except ImportError:
         return False
@@ -44,7 +44,7 @@ def is_senko_available() -> bool:
 def is_pyannote_available() -> bool:
     """Check if pyannote-audio is available."""
     try:
-        from pyannote.audio import Pipeline
+        from pyannote.audio import Pipeline  # noqa: F401
         return True
     except ImportError:
         return False
@@ -86,6 +86,7 @@ def load_diarization_pipeline(
     backend: str = "auto",
     use_auth_token: Optional[str] = None,
     device: str = "auto",
+    model_name: str = "pyannote/speaker-diarization-3.1",
 ) -> "DiarizationBackend":
     """Load a diarization pipeline with the specified backend.
 
@@ -96,7 +97,8 @@ def load_diarization_pipeline(
     Args:
         backend: Backend to use: 'auto', 'senko', or 'pyannote'
         use_auth_token: HuggingFace token (required for pyannote)
-        device: Device to use ('auto', 'cpu', 'cuda', 'mps')
+        device: Device to use ('auto', 'cpu', 'cuda', 'mps', 'mlx')
+        model_name: Model name for pyannote backend
 
     Returns:
         Configured diarization backend
@@ -134,8 +136,9 @@ def load_diarization_pipeline(
             )
 
         from whisperx_mlx.diarization.pyannote_backend import PyannoteDiarizationPipeline
-        logger.info("Loading pyannote diarization backend")
+        logger.info(f"Loading pyannote diarization backend (model: {model_name})")
         return PyannoteDiarizationPipeline(
+            model_name=model_name,
             use_auth_token=use_auth_token,
             device=device,
         )

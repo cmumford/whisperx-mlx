@@ -9,15 +9,18 @@ alignment/diarization.
 import gc
 import logging
 import threading
-from concurrent.futures import ThreadPoolExecutor, Future
-from typing import Optional, Union, List, Dict, Any, Tuple
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, Union
 
 import numpy as np
 import torch
 
-from whisperx_mlx.audio import load_audio, SAMPLE_RATE
-from whisperx_mlx.backends import load_model, get_default_device
-from whisperx_mlx.schema import TranscriptionResult, AlignedTranscriptionResult
+from whisperx_mlx.audio import load_audio
+from whisperx_mlx.backends import get_default_device, load_model
+from whisperx_mlx.schema import AlignedTranscriptionResult, TranscriptionResult
+
+if TYPE_CHECKING:
+    from whisperx_mlx.diarize import DiarizationPipeline
 
 logger = logging.getLogger(__name__)
 
@@ -157,11 +160,13 @@ def _load_diarization_model_background(
     hf_token: Optional[str],
     device: str,
     backend: str,
+    model_name: str = "pyannote/speaker-diarization-3.1",
 ) -> "DiarizationPipeline":
     """Load diarization model in background thread."""
     from whisperx_mlx.diarize import DiarizationPipeline
     logger.debug("Background: Starting diarization model load...")
     model = DiarizationPipeline(
+        model_name=model_name,
         use_auth_token=hf_token,
         device=device,
         backend=backend,
@@ -359,6 +364,7 @@ def transcribe_with_diarization(
     min_speakers: Optional[int] = None,
     max_speakers: Optional[int] = None,
     diarization_backend: str = "auto",
+    diarization_model: str = "pyannote/speaker-diarization-3.1",
     backend: str = "auto",
     device: Optional[str] = None,
     align: bool = True,
@@ -380,6 +386,7 @@ def transcribe_with_diarization(
         max_speakers: Maximum number of speakers (optional hint)
         diarization_backend: Diarization backend: 'auto', 'senko', or 'pyannote'
             'auto' uses Senko (CoreML) on Apple Silicon, pyannote elsewhere
+        diarization_model: Diarization model name (for pyannote backend)
         backend: ASR backend to use
         device: Device to use
         align: Whether to perform alignment before diarization
@@ -403,6 +410,7 @@ def transcribe_with_diarization(
         hf_token,
         device,
         diarization_backend,
+        diarization_model,
     )
 
     # Load audio
@@ -442,17 +450,10 @@ def transcribe_with_diarization(
     # By now, it should be ready (or close to ready) since transcription takes ~7-11s
     logger.info("Waiting for diarization model...")
     diarize_model = diarize_model_future.result()
-    logger.info(f"Performing diarization (backend: {diarization_backend})...")
+    logger.info(f"Performing diarization (backend: {diarize_model.backend_name})...")
 
-    # Diarization needs the audio path or we need to save temporarily
-    if audio_path:
-        diarize_input = audio_path
-    else:
-        import tempfile
-        import soundfile as sf
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-            sf.write(f.name, audio_data, SAMPLE_RATE)
-            diarize_input = f.name
+    # Use in-memory audio_data if available; backends handle numpy arrays directly
+    diarize_input: Union[str, np.ndarray] = audio_data if audio_data is not None else (audio_path or audio)
 
     diarize_segments = diarize_model(
         diarize_input,
